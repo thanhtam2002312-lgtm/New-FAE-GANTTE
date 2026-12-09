@@ -26,6 +26,7 @@ import {
   LayoutList,
   Palette,
   Check,
+  Copy,
   FileText,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
@@ -167,11 +168,14 @@ export default function App() {
   const [filterSales, setFilterSales] = useState<string | null>(null);
   const [isOverviewOpen, setIsOverviewOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchCollapsedIds, setSearchCollapsedIds] = useState<Set<string>>(new Set());
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [selectedTaskContext, setSelectedTaskContext] = useState<{
     task: Task;
     customerId: string;
     projectId: string;
     pnId: string;
+    isNew?: boolean;
   } | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("week");
@@ -187,27 +191,6 @@ export default function App() {
   const [addPNModalData, setAddPNModalData] = useState<{ customerId: string; projectId: string } | null>(null);
   const [editPNModalData, setEditPNModalData] = useState<{ customerId: string; projectId: string; pn: PN } | null>(null);
   const clickTimers = useRef<{ [key: string]: NodeJS.Timeout }>({});
-  const [longHoverId, setLongHoverId] = useState<string | null>(null);
-  const hoverTimerRef = useRef<Record<string, NodeJS.Timeout>>({});
-
-  const handleNameMouseEnter = (id: string) => {
-    if (hoverTimerRef.current[id]) {
-      clearTimeout(hoverTimerRef.current[id]);
-    }
-    hoverTimerRef.current[id] = setTimeout(() => {
-      setLongHoverId(id);
-    }, 800);
-  };
-
-  const handleNameMouseLeave = (id: string) => {
-    if (hoverTimerRef.current[id]) {
-      clearTimeout(hoverTimerRef.current[id]);
-      delete hoverTimerRef.current[id];
-    }
-    if (longHoverId === id) {
-      setLongHoverId(null);
-    }
-  };
   const [sortType, setSortType] = useState<'createdAt_asc' | 'createdAt_desc' | 'updatedAt_asc' | 'updatedAt_desc'>('updatedAt_desc');
   const [dragTask, setDragTask] = useState<Task | null>(null);
   const [zoom, setZoom] = useState(() => {
@@ -218,7 +201,8 @@ export default function App() {
     const saved = localStorage.getItem("fae_sidebar_width");
     return saved ? parseInt(saved, 10) : 340;
   });
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedFieldKey, setCopiedFieldKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<NodeJS.Timeout | null>(null);
   const [toast, setToast] = useState<{ message: string } | null>(null);
 
   useEffect(() => {
@@ -228,10 +212,41 @@ export default function App() {
     }
   }, [toast]);
 
-  const handleQuickCopy = (text: string, label: string) => {
+  const handleQuickCopy = (text: string, label: string, fieldKey?: string) => {
     if (!text) return;
     navigator.clipboard.writeText(text);
     setToast({ message: `${label} "${text}" 已复制` });
+    if (fieldKey) {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      setCopiedFieldKey(fieldKey);
+      copiedTimerRef.current = setTimeout(() => {
+        setCopiedFieldKey((curr) => (curr === fieldKey ? null : curr));
+      }, 1400);
+    }
+  };
+
+  const renderCopyIconButton = (fieldKey: string, value?: string, label?: string) => {
+    if (!value) return null;
+    const isCopied = copiedFieldKey === fieldKey;
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          handleQuickCopy(value, label || "内容", fieldKey);
+        }}
+        onDoubleClick={(e) => e.stopPropagation()}
+        className={cn(
+          "p-0.5 rounded transition-colors shrink-0 cursor-pointer items-center justify-center",
+          isCopied
+            ? "inline-flex text-[#34C759] bg-[#34C759]/15"
+            : "hidden group-hover/copy:inline-flex text-white/55 hover:text-white hover:bg-white/15"
+        )}
+        title={isCopied ? "已复制" : `复制${label || ""}`}
+      >
+        {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+      </button>
+    );
   };
 
   const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -594,7 +609,68 @@ export default function App() {
   }, [customers]);
 
   // --- Handlers ---
+  const isSearching = searchQuery.trim() !== "";
+
+  useEffect(() => {
+    setSearchCollapsedIds(new Set());
+  }, [searchQuery]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (isLoggedIn && displayMode === "gantt") {
+          e.preventDefault();
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isLoggedIn, displayMode]);
+
+  const openEditCustomerModal = (customerId: string) => {
+    const fullCustomer = customers.find((c) => c.id === customerId);
+    if (fullCustomer) {
+      setActiveEditCustomer(fullCustomer);
+      setShowEditCustomerModal(true);
+    }
+  };
+
+  const openEditProjectModal = (customerId: string, projectId: string) => {
+    const fullCustomer = customers.find((c) => c.id === customerId);
+    const fullProject = fullCustomer?.projects.find((p) => p.id === projectId);
+    if (fullCustomer && fullProject) {
+      setActiveEditProject({ customer: fullCustomer, project: fullProject });
+      setShowEditProjectModal(true);
+    }
+  };
+
+  const openEditPNModal = (customerId: string, projectId: string, pnId: string) => {
+    const fullCustomer = customers.find((c) => c.id === customerId);
+    const fullProject = fullCustomer?.projects.find((p) => p.id === projectId);
+    const fullPn = fullProject?.pns.find((item) => item.id === pnId);
+    if (fullCustomer && fullProject && fullPn) {
+      setEditPNModalData({ customerId, projectId, pn: fullPn });
+    }
+  };
+
   const toggleExpand = (id: string, childIdsToExpand?: string[]) => {
+    if (isSearching) {
+      setSearchCollapsedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) {
+          next.delete(id);
+          if (childIdsToExpand) {
+            childIdsToExpand.forEach((childId) => next.delete(childId));
+          }
+        } else {
+          next.add(id);
+        }
+        return next;
+      });
+      return;
+    }
     const newSet = new Set(expandedItems);
     if (newSet.has(id)) {
       newSet.delete(id);
@@ -608,11 +684,16 @@ export default function App() {
   };
 
   const isItemExpanded = (id: string) => {
-    if (searchQuery !== "") return true;
+    if (isSearching) return !searchCollapsedIds.has(id);
     return expandedItems.has(id);
   };
 
   const handleExpandAll = () => {
+    if (isSearching) {
+      setSearchCollapsedIds(new Set());
+      setToast({ message: "已展开全部搜索结果" });
+      return;
+    }
     const allIds = new Set<string>();
     (customers || []).forEach((c) => {
       allIds.add(c.id);
@@ -628,6 +709,21 @@ export default function App() {
   };
 
   const handleCollapseAll = () => {
+    if (isSearching) {
+      const allFilteredIds = new Set<string>();
+      (filteredCustomers || []).forEach((c) => {
+        allFilteredIds.add(c.id);
+        (c.projects || []).forEach((p) => {
+          allFilteredIds.add(p.id);
+          (p.pns || []).forEach((pn) => {
+            allFilteredIds.add(pn.id);
+          });
+        });
+      });
+      setSearchCollapsedIds(allFilteredIds);
+      setToast({ message: "已收起搜索结果" });
+      return;
+    }
     setExpandedItems(new Set());
     setToast({ message: "已收起全部层级" });
   };
@@ -655,13 +751,15 @@ export default function App() {
 
   const renderHighlight = (text: string, highlight: string) => {
     if (!text) return <span></span>;
-    if (!highlight.trim()) return <span>{text}</span>;
-    const regex = new RegExp(`(${highlight.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&")})`, "gi");
+    const trimmed = highlight.trim();
+    if (!trimmed) return <span>{text}</span>;
+    const regex = new RegExp(`(${trimmed.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&")})`, "gi");
     const parts = text.split(regex);
+    const lowerTrimmed = trimmed.toLowerCase();
     return (
       <span>
         {parts.map((part, i) =>
-          regex.test(part) ? (
+          part.toLowerCase() === lowerTrimmed ? (
             <mark
               key={i}
               className="bg-yellow-200 dark:bg-yellow-500/40 text-yellow-900 dark:text-yellow-100 px-0.5 rounded font-bold"
@@ -1441,13 +1539,6 @@ export default function App() {
     }
   };
 
-  const handleCopyCode = (code: string, id: string) => {
-    if (!code) return;
-    navigator.clipboard.writeText(code);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
-  };
-
   const handleSidebarMouseDown = (e: React.MouseEvent) => {
     e.preventDefault();
     isDraggingRef.current = true;
@@ -1472,7 +1563,35 @@ export default function App() {
 
   // --- Filtering & Sorting ---
   const filteredCustomers = useMemo(() => {
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
+
+    const matchesCustomer = (c: Customer) =>
+      !q ||
+      (c.nameZh || "").toLowerCase().includes(q) ||
+      (c.nameEn || "").toLowerCase().includes(q) ||
+      (c.customerCode || "").toLowerCase().includes(q) ||
+      (c.salesEn || "").toLowerCase().includes(q) ||
+      (c.salesCn || "").toLowerCase().includes(q) ||
+      (c.customerRd || "").toLowerCase().includes(q);
+
+    const matchesProject = (p: Project) =>
+      (p.name || "").toLowerCase().includes(q) ||
+      (p.ownerName || "").toLowerCase().includes(q) ||
+      (p.marketSegment || "").toLowerCase().includes(q) ||
+      (p.mpSchedule || "").toLowerCase().includes(q);
+
+    const matchesPn = (pn: PN) =>
+      (pn.name || "").toLowerCase().includes(q) ||
+      (pn.productLine || "").toLowerCase().includes(q) ||
+      (pn.status || "").toLowerCase().includes(q) ||
+      (pn.drStatus || "").toLowerCase().includes(q) ||
+      (pn.updated || "").toLowerCase().includes(q) ||
+      (pn.remark || "").toLowerCase().includes(q);
+
+    const matchesTask = (t: Task) =>
+      (t.name || "").toLowerCase().includes(q) ||
+      (t.owner || "").toLowerCase().includes(q) ||
+      (t.blocker || "").toLowerCase().includes(q);
     
     const filtered = customers
       .filter((c) => {
@@ -1483,18 +1602,13 @@ export default function App() {
         return true;
       })
       .map((c) => {
-        const customerMatches = 
-          !q ||
-          (c.nameZh || "").toLowerCase().includes(q) ||
-          (c.nameEn || "").toLowerCase().includes(q) ||
-          (c.customerCode || "").toLowerCase().includes(q) ||
-          (c.salesEn || "").toLowerCase().includes(q);
+        const customerMatches = matchesCustomer(c);
 
         return {
           ...c,
           projects: (c.projects || [])
             .map((p) => {
-              const projectMatches = customerMatches || (p.name || "").toLowerCase().includes(q);
+              const projectMatches = customerMatches || matchesProject(p);
               
               return {
                 ...p,
@@ -1509,33 +1623,31 @@ export default function App() {
                     return true;
                   })
                   .map((pn) => {
-                    const pnMatches = projectMatches || (pn.name || "").toLowerCase().includes(q) || (pn.productLine || "").toLowerCase().includes(q);
+                    const pnMatches = projectMatches || matchesPn(pn);
                     
                     return {
                       ...pn,
                       tasks: (pn.tasks || []).filter((t) => {
-                        const taskMatchesSearch = pnMatches || (t.name || "").toLowerCase().includes(q) || (t.owner || "").toLowerCase().includes(q);
+                        const taskMatchesSearch = pnMatches || matchesTask(t);
                         const matchesRisk = filterRisk ? t.status === "risk" : true;
                         return taskMatchesSearch && matchesRisk;
                       }),
                     };
                   })
                   .filter((pn) => {
-                    const pnMatches = projectMatches || (pn.name || "").toLowerCase().includes(q) || (pn.productLine || "").toLowerCase().includes(q);
+                    const pnMatches = projectMatches || matchesPn(pn);
                     return pn.tasks.length > 0 || ((pnMatches || filterStatus || filterProductLine) && !filterRisk);
                   }),
               };
             })
-            .filter((p) => p.pns.length > 0 || (customerMatches && !filterRisk && !filterStatus && !filterProductLine)),
+            .filter((p) => {
+              const projectMatches = customerMatches || matchesProject(p);
+              return p.pns.length > 0 || (projectMatches && !filterRisk && !filterStatus && !filterProductLine);
+            }),
         };
       })
       .filter((c) => {
-        const customerMatches = 
-          !q ||
-          (c.nameZh || "").toLowerCase().includes(q) ||
-          (c.nameEn || "").toLowerCase().includes(q) ||
-          (c.customerCode || "").toLowerCase().includes(q) ||
-          (c.salesEn || "").toLowerCase().includes(q);
+        const customerMatches = matchesCustomer(c);
         return c.projects.length > 0 || (customerMatches && !filterRisk && !filterStatus && !filterProductLine && !filterSales);
       });
 
@@ -1546,6 +1658,27 @@ export default function App() {
       return sortType.endsWith('asc') ? aVal - bVal : bVal - aVal;
     });
   }, [customers, searchQuery, filterRisk, filterStatus, filterProductLine, filterSales, sortType]);
+
+  const searchMatchStats = useMemo(() => {
+    let projects = 0;
+    let pns = 0;
+    let tasks = 0;
+    filteredCustomers.forEach((c) => {
+      projects += (c.projects || []).length;
+      (c.projects || []).forEach((p) => {
+        pns += (p.pns || []).length;
+        (p.pns || []).forEach((pn) => {
+          tasks += (pn.tasks || []).length;
+        });
+      });
+    });
+    return {
+      customers: filteredCustomers.length,
+      projects,
+      pns,
+      tasks,
+    };
+  }, [filteredCustomers]);
 
   // --- Timeline Calculations ---
   const columnWidth = useMemo(() => {
@@ -2357,44 +2490,68 @@ export default function App() {
             <div className="relative w-full">
               <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-white/70 pointer-events-none" />
               <input
+                ref={searchInputRef}
                 type="text"
-                placeholder="搜索项目..."
+                placeholder="搜索客户、项目、料号、任务..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-6.5 pr-6 py-1.5 bg-white/10 rounded-lg text-xs focus:ring-2 focus:ring-[#0071E3]/30 outline-none transition-all placeholder:text-white/40 text-white font-medium cursor-text select-text"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setSearchQuery("");
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-full pl-6.5 pr-6 py-1.5 bg-white/10 rounded-lg text-xs focus:ring-2 focus:ring-[#0071E3]/40 outline-none transition-all placeholder:text-white/40 text-white font-medium cursor-text select-text"
               />
               {searchQuery && (
                 <button
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 hover:bg-white/15 rounded-full transition-colors text-white/80 hover:text-white"
+                  onClick={() => {
+                    setSearchQuery("");
+                    searchInputRef.current?.focus();
+                  }}
+                  title="清空搜索 (Esc)"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 hover:bg-white/20 rounded-full transition-colors text-white/80 hover:text-white cursor-pointer"
                 >
-                  <X className="w-2.5 h-2.5" />
+                  <X className="w-3 h-3" />
                 </button>
               )}
             </div>
 
-            {/* Row 2: Action Toolbar */}
-            <div className="flex items-center justify-between px-0.5">
-              {/* Sort Selector */}
-              <GlassSelect
-                value={sortType}
-                onChange={(val) => setSortType(val as any)}
-                options={[
-                  { value: "createdAt_desc", label: "创建降序" },
-                  { value: "createdAt_asc", label: "创建升序" },
-                  { value: "updatedAt_desc", label: "修改降序" },
-                  { value: "updatedAt_asc", label: "修改升序" },
-                ]}
-                size="xs"
-                className="!bg-black/[0.03] dark:!bg-white/[0.06] hover:!bg-black/[0.06] dark:hover:!bg-white/[0.1] !border-white/10 !rounded-md"
-              />
+            {/* Row 2: Action Toolbar / Search Summary */}
+            <div className="flex items-center justify-between gap-1.5 px-0.5">
+              {isSearching ? (
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="text-[11px] font-semibold text-sky-300 bg-sky-500/15 border border-sky-400/25 px-1.5 py-0.5 rounded-md truncate"
+                    title={`匹配 ${searchMatchStats.customers} 客户 / ${searchMatchStats.projects} 项目 / ${searchMatchStats.pns} 料号 / ${searchMatchStats.tasks} 任务`}
+                  >
+                    {searchMatchStats.customers > 0
+                      ? `${searchMatchStats.customers}客户·${searchMatchStats.projects}项·${searchMatchStats.pns}PN`
+                      : "无匹配结果"}
+                  </span>
+                </div>
+              ) : (
+                /* Sort Selector */
+                <GlassSelect
+                  value={sortType}
+                  onChange={(val) => setSortType(val as any)}
+                  options={[
+                    { value: "createdAt_desc", label: "创建降序" },
+                    { value: "createdAt_asc", label: "创建升序" },
+                    { value: "updatedAt_desc", label: "修改降序" },
+                    { value: "updatedAt_asc", label: "修改升序" },
+                  ]}
+                  size="xs"
+                  className="!bg-black/[0.03] dark:!bg-white/[0.06] hover:!bg-black/[0.06] dark:hover:!bg-white/[0.1] !border-white/10 !rounded-md"
+                />
+              )}
 
               {/* Expand / Collapse buttons without '全部' word */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   onClick={handleExpandAll}
                   className="text-xs font-semibold text-white bg-black/[0.03] dark:bg-white/[0.06] hover:bg-black/[0.06] dark:hover:bg-white/[0.1] px-1.5 py-0.5 rounded-md transition-all active:scale-95 duration-150 cursor-pointer whitespace-nowrap text-center select-none glass-sub-text"
-                  title="全部展开"
+                  title={isSearching ? "展开全部搜索结果" : "全部展开"}
                 >
                   展开
                 </button>
@@ -2402,7 +2559,7 @@ export default function App() {
                 <button
                   onClick={handleCollapseAll}
                   className="text-xs font-semibold text-white bg-black/[0.03] dark:bg-white/[0.06] hover:bg-black/[0.06] dark:hover:bg-white/[0.1] px-1.5 py-0.5 rounded-md transition-all active:scale-95 duration-150 cursor-pointer whitespace-nowrap text-center select-none glass-sub-text"
-                  title="全部收起"
+                  title={isSearching ? "收起搜索结果" : "全部收起"}
                 >
                   收起
                 </button>
@@ -2416,6 +2573,31 @@ export default function App() {
             onScroll={handleSidebarScroll}
           >
             <div className="py-3 flex flex-col gap-1 relative" style={{ minHeight: "max-content" }}>
+            {filteredCustomers.length === 0 && (isSearching || filterRisk || filterStatus || filterProductLine || filterSales) && (
+              <div className="flex flex-col items-center justify-center py-12 px-4 text-center gap-3 select-none">
+                <div className="w-10 h-10 rounded-2xl bg-white/[0.08] border border-white/15 flex items-center justify-center text-white/50">
+                  <Search className="w-5 h-5" />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs font-semibold text-white/85">未找到匹配的项目或料号</span>
+                  {isSearching && (
+                    <span className="text-[11px] text-white/50 truncate max-w-[220px]">关键词：“{searchQuery.trim()}”</span>
+                  )}
+                </div>
+                <button
+                  onClick={() => {
+                    setSearchQuery("");
+                    setFilterRisk(false);
+                    setFilterStatus(null);
+                    setFilterProductLine(null);
+                    setFilterSales(null);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 text-xs font-semibold text-white transition-all active:scale-95 cursor-pointer"
+                >
+                  清空搜索与筛选
+                </button>
+              </div>
+            )}
             {filteredCustomers.map((customer) => (
               <div key={customer.id} className="flex flex-col gap-1 relative" style={{ contentVisibility: 'auto' }}>
                 {/* Customer Row */}
@@ -2434,158 +2616,63 @@ export default function App() {
                   </button>
 
                   <div className="flex-1 flex items-center justify-between gap-2 overflow-hidden pointer-events-none">
-                    <div className="flex flex-col overflow-hidden gap-0.5">
-                      <div 
-                        className="relative flex items-center gap-1.5 pointer-events-auto"
-                        onMouseEnter={() => handleNameMouseEnter(`cust_zh_${customer.id}`)}
-                        onMouseLeave={() => handleNameMouseLeave(`cust_zh_${customer.id}`)}
-                      >
+                    <div className="flex flex-col overflow-hidden gap-0.5 min-w-0">
+                      <div className="group/copy relative flex items-center gap-1 pointer-events-auto min-w-0">
                         <span
                           className="text-base font-bold truncate text-white cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 rounded px-1 -ml-1 transition-colors glass-title-text"
-                          onClick={(e) => {
-                            if (longHoverId === `cust_zh_${customer.id}`) {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.nameZh || "", "客户中文名称");
-                            }
-                          }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            setActiveEditCustomer(customer);
-                            setShowEditCustomerModal(true);
+                            openEditCustomerModal(customer.id);
                           }}
-                          title={longHoverId === `cust_zh_${customer.id}` ? "单击复制" : "双击查看详情"}
+                          title="双击查看及编辑客户"
                         >
                           {renderHighlight(customer.nameZh, searchQuery)}
                         </span>
-                        {longHoverId === `cust_zh_${customer.id}` && (
-                          <motion.span
-                            initial={{ opacity: 0, scale: 0.8 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.8 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.nameZh || "", "客户中文名称");
-                            }}
-                            className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                          >
-                            📋 单击复制
-                          </motion.span>
-                        )}
+                        {renderCopyIconButton(`cust_zh_${customer.id}`, customer.nameZh, "客户中文名称")}
                       </div>
 
-                      <div 
-                        className="relative flex items-center gap-1.5 pointer-events-auto"
-                        onMouseEnter={() => handleNameMouseEnter(`cust_en_${customer.id}`)}
-                        onMouseLeave={() => handleNameMouseLeave(`cust_en_${customer.id}`)}
-                      >
+                      <div className="group/copy relative flex items-center gap-1 pointer-events-auto min-w-0">
                         <span
                           className="text-xs font-medium text-white/80 truncate cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 rounded px-1 -ml-1 transition-colors glass-sub-text"
-                          onClick={(e) => {
-                            if (longHoverId === `cust_en_${customer.id}`) {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.nameEn || "", "客户英文名称");
-                            }
-                          }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            setActiveEditCustomer(customer);
-                            setShowEditCustomerModal(true);
+                            openEditCustomerModal(customer.id);
                           }}
-                          title={longHoverId === `cust_en_${customer.id}` ? "单击复制" : "双击查看详情"}
+                          title="双击查看及编辑客户"
                         >
                           {renderHighlight(customer.nameEn, searchQuery)}
                         </span>
-                        {longHoverId === `cust_en_${customer.id}` && (
-                          <motion.span
-                            initial={{ opacity: 0, scale: 0.8 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.8 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.nameEn || "", "客户英文名称");
-                            }}
-                            className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                          >
-                            📋 单击复制
-                          </motion.span>
-                        )}
+                        {renderCopyIconButton(`cust_en_${customer.id}`, customer.nameEn, "客户英文名称")}
                       </div>
                     </div>
 
                     <div className="flex flex-col items-end gap-0.5 shrink-0">
-                      <div 
-                        className="relative flex items-center gap-1.5 pointer-events-auto"
-                        onMouseEnter={() => handleNameMouseEnter(`cust_code_${customer.id}`)}
-                        onMouseLeave={() => handleNameMouseLeave(`cust_code_${customer.id}`)}
-                      >
+                      <div className="group/copy relative flex items-center gap-1 pointer-events-auto">
+                        {renderCopyIconButton(`cust_code_${customer.id}`, customer.customerCode, "客户代码")}
                         <span
                           className="text-[10px] bg-black/[0.08] dark:bg-black/40 px-1.5 py-0.5 rounded text-white border border-black/5 dark:border-white/10 font-mono font-semibold cursor-pointer hover:bg-black/15 dark:hover:bg-black/60 transition-colors shadow-2xs glass-sub-text"
-                          onClick={(e) => {
-                            if (longHoverId === `cust_code_${customer.id}`) {
-                              e.stopPropagation();
-                              handleCopyCode(customer.customerCode || "", customer.id);
-                            }
-                          }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            setActiveEditCustomer(customer);
-                            setShowEditCustomerModal(true);
+                            openEditCustomerModal(customer.id);
                           }}
-                          title={longHoverId === `cust_code_${customer.id}` ? "单击复制" : "双击查看详情"}
+                          title="双击查看及编辑客户"
                         >
-                          {copiedId === customer.id ? "已复制!" : (customer.customerCode || "Code")}
+                          {renderHighlight(customer.customerCode || "Code", searchQuery)}
                         </span>
-                        {longHoverId === `cust_code_${customer.id}` && (
-                          <motion.span
-                            initial={{ opacity: 0, scale: 0.8 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.8 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleCopyCode(customer.customerCode || "", customer.id);
-                            }}
-                            className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                          >
-                            📋 单击复制
-                          </motion.span>
-                        )}
                       </div>
 
-                      <div 
-                        className="relative flex items-center gap-1.5 pointer-events-auto"
-                        onMouseEnter={() => handleNameMouseEnter(`cust_sales_${customer.id}`)}
-                        onMouseLeave={() => handleNameMouseLeave(`cust_sales_${customer.id}`)}
-                      >
+                      <div className="group/copy relative flex items-center gap-1 pointer-events-auto">
+                        {renderCopyIconButton(`cust_sales_${customer.id}`, customer.salesEn, "销售人员")}
                         <span
                           className="text-[10px] font-semibold text-white/80 cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 rounded px-1 -mr-1 transition-colors glass-sub-text"
-                          onClick={(e) => {
-                            if (longHoverId === `cust_sales_${customer.id}`) {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.salesEn || "", "销售人员");
-                            }
-                          }}
                           onDoubleClick={(e) => {
                             e.stopPropagation();
-                            setActiveEditCustomer(customer);
-                            setShowEditCustomerModal(true);
+                            openEditCustomerModal(customer.id);
                           }}
+                          title="双击查看及编辑客户"
                         >
-                          {customer.salesEn || "Sales"}
+                          {renderHighlight(customer.salesEn || "Sales", searchQuery)}
                         </span>
-                        {longHoverId === `cust_sales_${customer.id}` && (
-                          <motion.span
-                            initial={{ opacity: 0, scale: 0.8 }}
-                            animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.8 }}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleQuickCopy(customer.salesEn || "", "销售人员");
-                            }}
-                            className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                          >
-                            📋 单击复制
-                          </motion.span>
-                        )}
                       </div>
                     </div>
                   </div>
@@ -2598,7 +2685,7 @@ export default function App() {
                         e.stopPropagation();
                         addProject(customer.id);
                       }}
-                      className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg transition-colors"
+                      className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg transition-colors cursor-pointer"
                       title="添加项目"
                     >
                       <Plus className="w-4 h-4" />
@@ -2608,7 +2695,7 @@ export default function App() {
                         e.stopPropagation();
                         deleteCustomer(customer.id);
                       }}
-                      className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg"
+                      className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
                       title="删除客户"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -2635,53 +2722,25 @@ export default function App() {
                             )}
                           </button>
                           <div className="flex-1 flex items-center overflow-hidden pointer-events-none">
-                            <div 
-                              className="relative flex items-center gap-1.5 pointer-events-auto"
-                              onMouseEnter={() => handleNameMouseEnter(`proj_${project.id}`)}
-                              onMouseLeave={() => handleNameMouseLeave(`proj_${project.id}`)}
-                            >
+                            <div className="group/copy relative flex items-center gap-1.5 pointer-events-auto min-w-0">
                               <span
                                 className="text-sm font-semibold text-[#1F2937] dark:text-[#F3F4F6] truncate cursor-pointer hover:bg-black/5 dark:hover:bg-white/10 rounded px-1 -ml-1 transition-colors glass-title-text"
-                                onClick={(e) => {
-                                  if (longHoverId === `proj_${project.id}`) {
-                                    e.stopPropagation();
-                                    handleQuickCopy(project.name || "", "项目名称");
-                                  }
-                                }}
                                 onDoubleClick={(e) => {
                                   e.stopPropagation();
-                                  setActiveEditProject({ customer, project });
-                                  setShowEditProjectModal(true);
+                                  openEditProjectModal(customer.id, project.id);
                                 }}
-                                title={
-                                  longHoverId === `proj_${project.id}`
-                                    ? "单击复制"
-                                    : `项目: ${project.name || ""}${project.marketSegment ? `\n市场: ${project.marketSegment}` : ""}${project.mpSchedule ? `\n量产: ${project.mpSchedule}` : ""}${project.ltrAmt ? `\nLTR: ${project.ltrAmt}` : ""}${project.ownerName ? `\n负责人: ${project.ownerName}` : ""}${project.ownerTitle ? ` (${project.ownerTitle})` : ""}${project.ownerPhone ? `\n电话: ${project.ownerPhone}` : ""}${project.ownerEmail ? `\n邮箱: ${project.ownerEmail}` : ""}\n\n(双击查看及编辑项目)`
-                                }
+                                title={`项目: ${project.name || ""}${project.marketSegment ? `\n市场: ${project.marketSegment}` : ""}${project.mpSchedule ? `\n量产: ${project.mpSchedule}` : ""}${project.ltrAmt ? `\nLTR: ${project.ltrAmt}` : ""}${project.ownerName ? `\n负责人: ${project.ownerName}` : ""}${project.ownerTitle ? ` (${project.ownerTitle})` : ""}${project.ownerPhone ? `\n电话: ${project.ownerPhone}` : ""}${project.ownerEmail ? `\n邮箱: ${project.ownerEmail}` : ""}\n\n(双击查看及编辑项目)`}
                               >
                                 {renderHighlight(project.name, searchQuery)}
                               </span>
+                              {renderCopyIconButton(`proj_${project.id}`, project.name, "项目名称")}
                               {project.ownerName && (
                                 <span 
                                   className="text-[10px] font-medium text-white/50 px-1.5 py-0.5 rounded-md bg-white/[0.06] border border-white/10 shrink-0 select-none"
                                   title={`负责人: ${project.ownerName}${project.ownerTitle ? ` (${project.ownerTitle})` : ""}`}
                                 >
-                                  {project.ownerName}
+                                  {renderHighlight(project.ownerName, searchQuery)}
                                 </span>
-                              )}
-                              {longHoverId === `proj_${project.id}` && (
-                                <motion.span
-                                  initial={{ opacity: 0, scale: 0.8 }}
-                                  animate={{ opacity: 1, scale: 1 }}
-                                  exit={{ opacity: 0, scale: 0.8 }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleQuickCopy(project.name || "", "项目名称");
-                                  }}
-                                  className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                                >
-                                  📋 单击复制
-                                </motion.span>
                               )}
                             </div>
                           </div>
@@ -2693,7 +2752,7 @@ export default function App() {
                                 e.stopPropagation();
                                 addPN(customer.id, project.id);
                               }}
-                              className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg"
+                              className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg cursor-pointer"
                               title="添加料号PN"
                             >
                               <Plus className="w-3.5 h-3.5" />
@@ -2703,7 +2762,7 @@ export default function App() {
                                 e.stopPropagation();
                                 deleteProject(customer.id, project.id);
                               }}
-                              className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg"
+                              className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
                               title="删除项目"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -2737,83 +2796,37 @@ export default function App() {
                                         <AlertCircle className="w-4 h-4 text-[#FF3B30] animate-pulse" />
                                       </span>
                                     )}
-                                    <div 
-                                      className="relative flex items-center gap-1.5 pointer-events-auto shrink-0"
-                                      onMouseEnter={() => handleNameMouseEnter(`pn_pl_${pn.id}`)}
-                                      onMouseLeave={() => handleNameMouseLeave(`pn_pl_${pn.id}`)}
-                                    >
+                                    <div className="group/copy relative flex items-center gap-1 pointer-events-auto shrink-0">
                                       <span
                                         className={cn(
                                           "text-xs px-2 py-0.5 rounded font-medium cursor-pointer hover:opacity-80 transition-opacity",
                                           getBadgeColor(pn.productLine || "")
                                         )}
-                                        onClick={(e) => {
-                                          if (longHoverId === `pn_pl_${pn.id}`) {
-                                            e.stopPropagation();
-                                            handleQuickCopy(pn.productLine || "", "产品线");
-                                          }
-                                        }}
                                         onDoubleClick={(e) => {
                                           e.stopPropagation();
-                                          setEditPNModalData({ customerId: customer.id, projectId: project.id, pn });
+                                          openEditPNModal(customer.id, project.id, pn.id);
                                         }}
-                                        title={longHoverId === `pn_pl_${pn.id}` ? "单击复制" : "双击查看详情"}
+                                        title="双击查看及编辑料号"
                                       >
                                         {renderHighlight(pn.productLine || "PL", searchQuery)}
                                       </span>
-                                      {longHoverId === `pn_pl_${pn.id}` && (
-                                        <motion.span
-                                          initial={{ opacity: 0, scale: 0.8 }}
-                                          animate={{ opacity: 1, scale: 1 }}
-                                          exit={{ opacity: 0, scale: 0.8 }}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            handleQuickCopy(pn.productLine || "", "产品线");
-                                          }}
-                                          className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                                        >
-                                          📋 单击复制
-                                        </motion.span>
-                                      )}
+                                      {renderCopyIconButton(`pn_pl_${pn.id}`, pn.productLine, "产品线")}
                                     </div>
 
                                     {/* PN Name */}
-                                    <div className="flex-1 flex items-center overflow-hidden">
-                                      <div 
-                                        className="relative flex items-center gap-1.5 pointer-events-auto"
-                                        onMouseEnter={() => handleNameMouseEnter(`pn_name_${pn.id}`)}
-                                        onMouseLeave={() => handleNameMouseLeave(`pn_name_${pn.id}`)}
-                                      >
+                                    <div className="flex-1 flex items-center overflow-hidden min-w-0">
+                                      <div className="group/copy relative flex items-center gap-1 pointer-events-auto min-w-0">
                                         <span
                                           className="text-xs font-bold text-white truncate cursor-pointer hover:bg-black/5 rounded px-1 -ml-1 transition-colors glass-sub-text"
-                                          onClick={(e) => {
-                                            if (longHoverId === `pn_name_${pn.id}`) {
-                                              e.stopPropagation();
-                                              handleQuickCopy(pn.name || "", "料号(PN)名称");
-                                            }
-                                          }}
                                           onDoubleClick={(e) => {
                                             e.stopPropagation();
-                                            setEditPNModalData({ customerId: customer.id, projectId: project.id, pn });
+                                            openEditPNModal(customer.id, project.id, pn.id);
                                           }}
-                                          title={longHoverId === `pn_name_${pn.id}` ? "单击复制" : "双击查看详情"}
+                                          title="双击查看及编辑料号"
                                         >
                                           {renderHighlight(pn.name, searchQuery)}
                                         </span>
-                                        {longHoverId === `pn_name_${pn.id}` && (
-                                          <motion.span
-                                            initial={{ opacity: 0, scale: 0.8 }}
-                                            animate={{ opacity: 1, scale: 1 }}
-                                            exit={{ opacity: 0, scale: 0.8 }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              handleQuickCopy(pn.name || "", "料号(PN)名称");
-                                            }}
-                                            className="px-1.5 py-0.5 text-[9px] bg-[#0071E3] text-white rounded-md font-medium shadow-sm cursor-pointer whitespace-nowrap"
-                                          >
-                                            📋 单击复制
-                                          </motion.span>
-                                        )}
+                                        {renderCopyIconButton(`pn_name_${pn.id}`, pn.name, "料号(PN)名称")}
                                       </div>
                                     </div>
 
@@ -2864,7 +2877,7 @@ export default function App() {
                                         e.stopPropagation();
                                         addTask(customer.id, project.id, pn.id);
                                       }}
-                                      className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg"
+                                      className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg cursor-pointer"
                                       title="添加任务"
                                     >
                                       <Plus className="w-3 h-3" />
@@ -2874,7 +2887,7 @@ export default function App() {
                                         e.stopPropagation();
                                         deletePN(customer.id, project.id, pn.id);
                                       }}
-                                      className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg"
+                                      className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
                                       title="删除PN"
                                     >
                                       <Trash2 className="w-3 h-3" />
@@ -2925,7 +2938,7 @@ export default function App() {
                                                 task.id,
                                               );
                                             }}
-                                            className="p-1 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded ml-1"
+                                            className="p-1 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded ml-1 cursor-pointer"
                                             title="删除任务"
                                           >
                                             <Trash2 className="w-2.5 h-2.5" />
@@ -3266,17 +3279,20 @@ export default function App() {
         />
       )}
 
-      {showEditCustomerModal && activeEditCustomer && (
-        <EditCustomerModal
-          customers={customers}
-          customer={activeEditCustomer}
-          onClose={() => {
-            setShowEditCustomerModal(false);
-            setActiveEditCustomer(null);
-          }}
-          onSave={handleSaveEditCustomer}
-        />
-      )}
+      {showEditCustomerModal && activeEditCustomer && (() => {
+        const liveCustomer = customers.find((c) => c.id === activeEditCustomer.id) || activeEditCustomer;
+        return (
+          <EditCustomerModal
+            customers={customers}
+            customer={liveCustomer}
+            onClose={() => {
+              setShowEditCustomerModal(false);
+              setActiveEditCustomer(null);
+            }}
+            onSave={handleSaveEditCustomer}
+          />
+        );
+      })()}
 
       {showAddProjectModal && (
         <AddProjectModal
@@ -3293,18 +3309,22 @@ export default function App() {
         />
       )}
 
-      {showEditProjectModal && activeEditProject && (
-        <EditProjectModal
-          customers={customers}
-          customer={activeEditProject.customer}
-          project={activeEditProject.project}
-          onClose={() => {
-            setShowEditProjectModal(false);
-            setActiveEditProject(null);
-          }}
-          onSave={handleSaveEditProject}
-        />
-      )}
+      {showEditProjectModal && activeEditProject && (() => {
+        const liveCustomer = customers.find((c) => c.id === activeEditProject.customer.id) || activeEditProject.customer;
+        const liveProject = liveCustomer.projects.find((p) => p.id === activeEditProject.project.id) || activeEditProject.project;
+        return (
+          <EditProjectModal
+            customers={customers}
+            customer={liveCustomer}
+            project={liveProject}
+            onClose={() => {
+              setShowEditProjectModal(false);
+              setActiveEditProject(null);
+            }}
+            onSave={handleSaveEditProject}
+          />
+        );
+      })()}
 
       {addPNModalData && (() => {
         const currentCustomer = customers.find(c => c.id === addPNModalData.customerId);
@@ -3323,13 +3343,14 @@ export default function App() {
       {editPNModalData && (() => {
         const currentCustomer = customers.find(c => c.id === editPNModalData.customerId);
         const currentProject = currentCustomer?.projects.find(p => p.id === editPNModalData.projectId);
+        const currentPn = currentProject?.pns.find(item => item.id === editPNModalData.pn.id) || editPNModalData.pn;
         if (!currentCustomer || !currentProject) return null;
         return (
           <EditPNModal
             customers={customers}
             customer={currentCustomer}
             project={currentProject}
-            pn={editPNModalData.pn}
+            pn={currentPn}
             onClose={() => setEditPNModalData(null)}
             onSave={handleEditPNSubmit}
           />
