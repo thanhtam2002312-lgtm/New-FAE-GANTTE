@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
-import { Customer, Project, PN, Task } from "../types";
-import { Plus, Trash2, Edit2, Filter, Check, X, Search, RotateCcw, ChevronLeft, ChevronRight, Maximize2, Sparkles, SlidersHorizontal } from "lucide-react";
+import { Customer, Project, PN, Task, PNStatus } from "../types";
+import { Plus, Trash2, Edit2, Filter, Check, X, Search, RotateCcw, ChevronLeft, ChevronRight, Maximize2, Sparkles, SlidersHorizontal, CheckSquare } from "lucide-react";
 import { cn } from "../utils/cn";
 import { GlassSelect } from "./GlassSelect";
 
@@ -19,6 +19,7 @@ interface ExcelViewProps {
   onDeleteTask: (customerId: string, projectId: string, pnId: string, taskId: string) => void;
   onUpdateCustomer: (updatedCustomer: Customer) => void;
   onAddFullRow?: (afterCustomerId: string, newCustomer: Customer) => void;
+  onBatchUpdatePNs?: (pnIds: string[], patch: Partial<PN>) => void;
 }
 
 function InlineInput({ value, onChange, className, listId }: { value: string; onChange: (v: string) => void; className?: string; listId?: string }) {
@@ -199,7 +200,7 @@ export const DEFAULT_COLUMNS: ColumnConfig[] = [
   { key: "updated", label: "Updated", defaultWidth: 320, minWidth: 180 },
 ];
 
-export const DEFAULT_ACTION_WIDTH = 90;
+export const DEFAULT_ACTION_WIDTH = 104;
 export const DEFAULT_ACTIVITY_WIDTH = 360;
 
 export function ExcelView({
@@ -214,9 +215,13 @@ export function ExcelView({
   onDeleteTask,
   onUpdateCustomer,
   onAddFullRow,
+  onBatchUpdatePNs,
 }: ExcelViewProps) {
   const flatData: any[] = [];
   const [filters, setFilters] = useState<Record<string, string[]>>({});
+  const [globalSearch, setGlobalSearch] = useState("");
+  const globalSearchRef = useRef<HTMLInputElement>(null);
+  const [selectedPnIds, setSelectedPnIds] = useState<Set<string>>(new Set());
   const [activeFilterCol, setActiveFilterCol] = useState<string | null>(null);
   const [filterSearch, setFilterSearch] = useState("");
   const [newRowIds, setNewRowIds] = useState<Set<string>>(new Set());
@@ -226,6 +231,37 @@ export function ExcelView({
   const headerScrollRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const isSyncingScroll = useRef(false);
+
+  // Cmd/Ctrl+K focuses global search inside Excel view
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        globalSearchRef.current?.focus();
+        globalSearchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  // Remove any selected PN ids that no longer exist
+  useEffect(() => {
+    if (selectedPnIds.size === 0) return;
+    const validIds = new Set<string>();
+    (customers || []).forEach((c) =>
+      (c.projects || []).forEach((p) =>
+        (p.pns || []).forEach((pn) => validIds.add(pn.id)),
+      ),
+    );
+    let changed = false;
+    const next = new Set<string>();
+    selectedPnIds.forEach((id) => {
+      if (validIds.has(id)) next.add(id);
+      else changed = true;
+    });
+    if (changed) setSelectedPnIds(next);
+  }, [customers]);
 
   const scrollTable = (direction: "left" | "right") => {
     if (!bodyScrollRef.current) return;
@@ -538,6 +574,8 @@ export function ExcelView({
     return Array.from(values).sort();
   };
 
+  const normalizedGlobalQuery = globalSearch.trim().toLowerCase();
+
   const filteredData = flatData.filter(row => {
     for (const [key, selectedValues] of Object.entries(filters) as [string, string[]][]) {
       if (!selectedValues || selectedValues.length === 0) continue;
@@ -546,8 +584,101 @@ export function ExcelView({
         return false;
       }
     }
+    if (normalizedGlobalQuery) {
+      const c = row.customer as Customer;
+      const p = row.project as Project | undefined;
+      const pn = row.pn as PN | undefined;
+      const haystack = [
+        c.salesEn,
+        c.salesCn,
+        c.customerCode,
+        c.nameEn,
+        c.nameZh,
+        c.customerRd,
+        p?.name,
+        p?.mpSchedule,
+        p?.marketSegment,
+        p?.ownerName,
+        pn?.name,
+        pn?.productLine,
+        pn?.status,
+        pn?.drStatus,
+        pn?.marketSegment,
+        pn?.socketCreateDate,
+        pn?.socketTotalLtrAmt,
+        pn?.channelOk,
+        pn?.remark,
+        pn?.updated,
+        ...(pn?.tasks || []).flatMap((t) => [t.name, t.owner, t.blocker]),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!haystack.includes(normalizedGlobalQuery)) {
+        return false;
+      }
+    }
     return true;
   });
+
+  const selectablePnIds = filteredData
+    .map((row) => row.pn?.id as string | undefined)
+    .filter((id): id is string => Boolean(id));
+
+  const allVisibleSelected =
+    selectablePnIds.length > 0 && selectablePnIds.every((id) => selectedPnIds.has(id));
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedPnIds((prev) => {
+        const next = new Set(prev);
+        selectablePnIds.forEach((id) => next.delete(id));
+        return next;
+      });
+    } else {
+      setSelectedPnIds((prev) => {
+        const next = new Set(prev);
+        selectablePnIds.forEach((id) => next.add(id));
+        return next;
+      });
+    }
+  };
+
+  const toggleSelectPn = (pnId: string) => {
+    setSelectedPnIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pnId)) next.delete(pnId);
+      else next.add(pnId);
+      return next;
+    });
+  };
+
+  const applyBatchPatch = (patch: Partial<PN>) => {
+    const ids: string[] = Array.from(selectedPnIds);
+    if (ids.length === 0) return;
+    if (onBatchUpdatePNs) {
+      onBatchUpdatePNs(ids, patch);
+      return;
+    }
+    // Fallback if onBatchUpdatePNs not provided
+    const idSet = new Set(ids);
+    customers.forEach((c) => {
+      let changed = false;
+      const updatedProjects = (c.projects || []).map((p) => ({
+        ...p,
+        pns: (p.pns || []).map((pn) => {
+          if (idSet.has(pn.id)) {
+            changed = true;
+            return { ...pn, ...patch, updatedAt: Date.now() };
+          }
+          return pn;
+        }),
+      }));
+      if (changed) {
+        onUpdateCustomer({ ...c, projects: updatedProjects, updatedAt: Date.now() });
+      }
+    });
+  };
 
   const getColWidth = (key: string): number => {
     if (key === "action") return columnWidths["action"] ?? DEFAULT_ACTION_WIDTH;
@@ -819,17 +950,54 @@ export function ExcelView({
        <datalist id="list_pnName">{pnNameOptions.map(o => <option key={o} value={o} />)}</datalist>
 
        {/* Top Header Bar - Seamless Glass */}
-       <div className="h-[60px] px-6 shrink-0 bg-transparent border-b border-white/[0.08] flex items-center justify-between select-none">
-          <div className="flex items-center gap-2.5">
-            <div className="w-2.5 h-2.5 rounded-full bg-[#007AFF] shadow-sm shadow-[#007AFF]/40" />
-            <h2 className="text-base font-bold tracking-tight text-white drop-shadow-xs">Excel 数据视图</h2>
+       <div className="h-[60px] px-6 shrink-0 bg-transparent border-b border-white/[0.08] flex items-center justify-between gap-4 select-none">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-2.5 h-2.5 rounded-full bg-[#007AFF] shadow-sm shadow-[#007AFF]/40 shrink-0" />
+            <h2 className="text-base font-bold tracking-tight text-white drop-shadow-xs whitespace-nowrap">Excel 数据视图</h2>
+            <span className="text-[11px] font-semibold text-white/70 bg-white/[0.08] border border-white/10 px-2 py-0.5 rounded-full tabular-nums whitespace-nowrap">
+              {normalizedGlobalQuery || Object.keys(filters).length > 0
+                ? `${filteredData.length} / ${flatData.length} 行`
+                : `${flatData.length} 行`}
+            </span>
             {Object.keys(filters).length > 0 && (
-              <span className="text-[11px] font-semibold text-white bg-[#007AFF] px-2 py-0.5 rounded-full shadow-xs">
-                已激活 {Object.keys(filters).length} 个筛选
+              <span className="text-[11px] font-semibold text-white bg-[#007AFF] px-2 py-0.5 rounded-full shadow-xs whitespace-nowrap">
+                已激活 {Object.keys(filters).length} 个列筛选
               </span>
             )}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 shrink-0">
+            {/* Global Full-Table Search Input */}
+            <div className="relative w-52 sm:w-64">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-white/60 pointer-events-none" />
+              <input
+                ref={globalSearchRef}
+                type="text"
+                value={globalSearch}
+                onChange={(e) => setGlobalSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setGlobalSearch("");
+                    e.currentTarget.blur();
+                  }
+                }}
+                placeholder="全表搜索客户、项目、料号、进展..."
+                className="w-full pl-8 pr-7 py-1.5 bg-white/[0.08] hover:bg-white/[0.12] focus:bg-white/[0.14] border border-white/15 focus:border-[#007AFF]/60 rounded-xl text-xs text-white placeholder:text-white/45 outline-none transition-all select-text cursor-text"
+              />
+              {globalSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setGlobalSearch("");
+                    globalSearchRef.current?.focus();
+                  }}
+                  title="清空搜索 (Esc)"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-white/65 hover:text-white hover:bg-white/15 rounded-full transition-colors cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+
             {/* Horizontal Scroll & Column Width Tools */}
             <div className="flex items-center gap-0.5 bg-white/[0.06] hover:bg-white/[0.1] border border-white/10 rounded-xl p-0.5 backdrop-blur-md transition-colors">
               <button
@@ -856,17 +1024,81 @@ export function ExcelView({
               </button>
             </div>
 
-            {Object.keys(filters).length > 0 && (
+            {(Object.keys(filters).length > 0 || normalizedGlobalQuery.length > 0) && (
               <button
-                onClick={() => setFilters({})}
-                className="flex items-center gap-1 text-xs text-[#FF453A] hover:bg-[#FF453A]/15 px-2.5 py-1 rounded-lg transition-colors font-medium cursor-pointer"
+                onClick={() => {
+                  setFilters({});
+                  setGlobalSearch("");
+                }}
+                className="flex items-center gap-1 text-xs text-[#FF453A] hover:bg-[#FF453A]/15 px-2.5 py-1.5 rounded-xl transition-colors font-medium cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-3 h-3" />
-                <span>清除全部筛选</span>
+                <span>重置筛选</span>
               </button>
             )}
           </div>
        </div>
+
+       {/* Batch Edit Action Toolbar (Visible when 1+ PN rows are selected) */}
+       {selectedPnIds.size > 0 && (
+         <div className="px-6 py-2 shrink-0 bg-[#007AFF]/15 border-b border-[#007AFF]/30 backdrop-blur-md flex flex-wrap items-center justify-between gap-3 select-none">
+           <div className="flex items-center gap-2.5">
+             <span className="flex items-center gap-1.5 text-xs font-bold text-white">
+               <CheckSquare className="w-4 h-4 text-[#60A5FA]" />
+               已选中 {selectedPnIds.size} 条料号
+             </span>
+             {!allVisibleSelected && selectablePnIds.length > 0 && (
+               <button
+                 type="button"
+                 onClick={toggleSelectAllVisible}
+                 className="text-[11px] font-semibold text-sky-200 hover:text-white underline underline-offset-2 cursor-pointer"
+               >
+                 全选当前 {selectablePnIds.length} 条
+               </button>
+             )}
+           </div>
+           <div className="flex items-center gap-2 flex-wrap">
+             <GlassSelect
+               value=""
+               onChange={(val) => {
+                 if (val) applyBatchPatch({ status: val as PNStatus });
+               }}
+               placeholder="批量修改状态..."
+               options={[
+                 { value: "Leads", label: "状态 → Leads" },
+                 { value: "NBO", label: "状态 → NBO" },
+                 { value: "DIN", label: "状态 → DIN" },
+                 { value: "DFIN", label: "状态 → DFIN" },
+                 { value: "DWIN", label: "状态 → DWIN" },
+                 { value: "DLOST", label: "状态 → DLOST" },
+               ]}
+               size="xs"
+               className="min-w-[126px] !bg-white/15 !border-white/25"
+             />
+             <GlassSelect
+               value=""
+               onChange={(val) => {
+                 if (val === "Yes" || val === "No") applyBatchPatch({ channelOk: val });
+               }}
+               placeholder="批量修改渠道..."
+               options={[
+                 { value: "Yes", label: "渠道 → Yes" },
+                 { value: "No", label: "渠道 → No" },
+               ]}
+               size="xs"
+               className="min-w-[120px] !bg-white/15 !border-white/25"
+             />
+             <button
+               type="button"
+               onClick={() => setSelectedPnIds(new Set())}
+               className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-semibold text-white/90 transition-colors cursor-pointer"
+             >
+               <X className="w-3 h-3" />
+               <span>取消选择</span>
+             </button>
+           </div>
+         </div>
+       )}
 
        {/* Fixed Columns Header Row - Pinned directly below the Top Bar */}
        <div 
@@ -891,7 +1123,27 @@ export function ExcelView({
             <thead>
               <tr className="text-white">
                 <th className="relative p-2.5 border-r border-white/[0.08] font-semibold align-middle text-center bg-transparent group/th">
-                  <div className="text-center font-bold text-white/90 px-2 drop-shadow-xs">操作</div>
+                  <div className="flex items-center justify-center gap-1.5 font-bold text-white/90 px-1 drop-shadow-xs">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleSelectAllVisible();
+                      }}
+                      disabled={selectablePnIds.length === 0}
+                      title={allVisibleSelected ? "取消全选当前列表" : "全选当前列表料号以批量修改"}
+                      className={cn(
+                        "w-4 h-4 rounded-md border flex items-center justify-center transition-all cursor-pointer shrink-0",
+                        allVisibleSelected
+                          ? "bg-[#007AFF] border-[#60A5FA] text-white shadow-xs"
+                          : "bg-white/[0.08] border-white/30 hover:border-white/60 text-transparent",
+                        selectablePnIds.length === 0 && "opacity-30 cursor-not-allowed",
+                      )}
+                    >
+                      <Check className="w-3 h-3 stroke-[3]" />
+                    </button>
+                    <span>操作</span>
+                  </div>
                   <div
                     onMouseDown={(e) => handleResizerMouseDown("action", e)}
                     onDoubleClick={(e) => handleAutoFitColumn("action", e)}
@@ -1037,12 +1289,14 @@ export function ExcelView({
                   const pn = row.pn as PN | undefined;
                   const isNewRow = pn && newRowIds.has(pn.id);
                   const isMenuOpen = pn && rowMenuOpen === pn.id;
+                  const isRowSelected = Boolean(pn && selectedPnIds.has(pn.id));
 
                   return (
                     <tr 
                       key={`${c.id}-${p?.id || 'none'}-${pn?.id || 'none'}`} 
                       className={cn(
                         "hover:bg-white/[0.04] transition-colors group relative", 
+                        isRowSelected ? "bg-[#007AFF]/15 hover:bg-[#007AFF]/20" : "",
                         isNewRow ? "bg-[#34C759]/20" : "", 
                         isMenuOpen ? "z-50 focus-within:z-50" : ""
                       )}
@@ -1066,9 +1320,22 @@ export function ExcelView({
                                </>
                             )}
 
-                            {/* PN Level Add Row / Delete */}
+                            {/* PN Level Select / Add Row / Delete */}
                             {pn && p && (
                                <>
+                               <button
+                                 type="button"
+                                 onClick={() => toggleSelectPn(pn.id)}
+                                 title={isRowSelected ? "取消勾选" : "勾选用于批量修改"}
+                                 className={cn(
+                                   "w-4 h-4 rounded-md border flex items-center justify-center transition-all cursor-pointer shrink-0",
+                                   isRowSelected
+                                     ? "bg-[#007AFF] border-[#60A5FA] text-white shadow-xs"
+                                     : "bg-white/[0.06] border-white/25 hover:border-white/60 text-transparent",
+                                 )}
+                               >
+                                 <Check className="w-3 h-3 stroke-[3]" />
+                               </button>
                                <div className="relative">
                                  <button title="增加行" onClick={() => setRowMenuOpen(rowMenuOpen === pn.id ? null : pn.id)} className="p-1 text-white/90 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.15))] bg-white/[0.08] rounded-lg flex items-center justify-center transition-colors"><Plus className="w-3 h-3"/></button>
                                  {rowMenuOpen === pn.id && (

@@ -28,6 +28,8 @@ import {
   Check,
   Copy,
   FileText,
+  Star,
+  ClipboardList,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -56,6 +58,7 @@ import EditProjectModal from "./components/EditProjectModal";
 import EditPNModal from "./components/EditPNModal";
 import AddPNModal from "./components/AddPNModal";
 import { OverviewModal } from "./components/OverviewModal";
+import { WeeklyReportModal } from "./components/WeeklyReportModal";
 import { ExcelView } from "./components/ExcelView";
 import { MacDesktopLayer, DEFAULT_FALLBACK_URL } from "./components/MacDesktopLayer";
 import { GlassSelect } from "./components/GlassSelect";
@@ -163,10 +166,22 @@ export default function App() {
   const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [filterRisk, setFilterRisk] = useState(false);
+  const [filterUrgency, setFilterUrgency] = useState<"all" | "overdue" | "dueSoon">("all");
   const [filterStatus, setFilterStatus] = useState<string | null>(null);
   const [filterProductLine, setFilterProductLine] = useState<string | null>(null);
   const [filterSales, setFilterSales] = useState<string | null>(null);
   const [isOverviewOpen, setIsOverviewOpen] = useState(false);
+  const [isWeeklyReportOpen, setIsWeeklyReportOpen] = useState(false);
+  const [hoveredTaskId, setHoveredTaskId] = useState<string | null>(null);
+  const [creatingRange, setCreatingRange] = useState<{
+    customerId: string;
+    projectId: string;
+    pnId: string;
+    startX: number;
+    currentX: number;
+    startDate: string;
+    endDate: string;
+  } | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCollapsedIds, setSearchCollapsedIds] = useState<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -1255,16 +1270,19 @@ export default function App() {
     setToast({ message: "修改项目成功" });
   };
 
-  const addTask = (customerId: string, projectId: string, pnId: string) => {
-    const today = getCurrentDateStr();
-    const end = new Date();
-    end.setDate(end.getDate() + 7);
+  const openNewTaskWithDates = (
+    customerId: string,
+    projectId: string,
+    pnId: string,
+    startDate: string,
+    endDate: string,
+  ) => {
     const newTask: Task = {
       id: generateId(),
       name: "",
       status: "standard",
-      startDate: today,
-      endDate: end.toISOString().split("T")[0],
+      startDate,
+      endDate,
       owner: "我",
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1278,6 +1296,75 @@ export default function App() {
       isNew: true,
     });
     setIsModalOpen(true);
+  };
+
+  const addTask = (customerId: string, projectId: string, pnId: string) => {
+    const today = getCurrentDateStr();
+    const end = new Date();
+    end.setDate(end.getDate() + 7);
+    const endStr = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, "0")}-${String(end.getDate()).padStart(2, "0")}`;
+    openNewTaskWithDates(customerId, projectId, pnId, today, endStr);
+  };
+
+  const togglePinCustomer = (customerId: string) => {
+    let nextPinned = false;
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id === customerId) {
+          nextPinned = !c.pinned;
+          return { ...c, pinned: nextPinned };
+        }
+        return c;
+      }),
+    );
+    setToast({ message: nextPinned ? "已置顶客户" : "已取消置顶" });
+  };
+
+  const togglePinProject = (customerId: string, projectId: string) => {
+    let nextPinned = false;
+    setCustomers((prev) =>
+      prev.map((c) => {
+        if (c.id !== customerId) return c;
+        return {
+          ...c,
+          projects: (c.projects || []).map((p) => {
+            if (p.id === projectId) {
+              nextPinned = !p.pinned;
+              return { ...p, pinned: nextPinned };
+            }
+            return p;
+          }),
+        };
+      }),
+    );
+    setToast({ message: nextPinned ? "已置顶项目" : "已取消置顶" });
+  };
+
+  const handleBatchUpdatePNs = (pnIds: string[], patch: Partial<PN>) => {
+    if (pnIds.length === 0) return;
+    const idSet = new Set(pnIds);
+    const nowTs = Date.now();
+    setCustomers((prev) =>
+      prev.map((c) => {
+        let customerChanged = false;
+        const nextProjects = (c.projects || []).map((p) => {
+          let projectChanged = false;
+          const nextPns = (p.pns || []).map((pn) => {
+            if (idSet.has(pn.id)) {
+              customerChanged = true;
+              projectChanged = true;
+              return { ...pn, ...patch, updatedAt: nowTs };
+            }
+            return pn;
+          });
+          if (!projectChanged) return p;
+          return { ...p, pns: nextPns, updatedAt: nowTs };
+        });
+        if (!customerChanged) return c;
+        return { ...c, projects: nextProjects, updatedAt: nowTs };
+      }),
+    );
+    setToast({ message: `已批量更新 ${pnIds.length} 条料号` });
   };
 
   const updateCustomerField = (
@@ -1561,9 +1648,69 @@ export default function App() {
     window.addEventListener("mouseup", handleMouseUp);
   };
 
+  // --- Overdue & Due Soon Urgency ---
+  const getTaskUrgency = (task: Task): { level: "overdue" | "dueSoon" | "none"; days: number } => {
+    if (task.status === "done" || !task.endDate) return { level: "none", days: 0 };
+    const match = task.endDate.trim().match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    const endObj = match
+      ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+      : new Date(task.endDate);
+    if (isNaN(endObj.getTime())) return { level: "none", days: 0 };
+    endObj.setHours(0, 0, 0, 0);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const diffDays = Math.round((endObj.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+    if (diffDays < 0) return { level: "overdue", days: Math.abs(diffDays) };
+    if (diffDays <= 7) return { level: "dueSoon", days: diffDays };
+    return { level: "none", days: diffDays };
+  };
+
+  const urgencyStats = useMemo(() => {
+    let overdueCount = 0;
+    let dueSoonCount = 0;
+    (customers || []).forEach((c) => {
+      (c.projects || []).forEach((p) => {
+        (p.pns || []).forEach((pn) => {
+          (pn.tasks || []).forEach((t) => {
+            const u = getTaskUrgency(t);
+            if (u.level === "overdue") overdueCount++;
+            else if (u.level === "dueSoon") dueSoonCount++;
+          });
+        });
+      });
+    });
+    return { overdueCount, dueSoonCount };
+  }, [customers]);
+
+  const handleToggleUrgencyFilter = (target: "overdue" | "dueSoon") => {
+    const next = filterUrgency === target ? "all" : target;
+    setFilterUrgency(next);
+    if (next !== "all") {
+      const toExpand = new Set<string>();
+      (customers || []).forEach((c) => {
+        let custHas = false;
+        (c.projects || []).forEach((p) => {
+          let projHas = false;
+          (p.pns || []).forEach((pn) => {
+            const hasMatch = (pn.tasks || []).some((t) => getTaskUrgency(t).level === next);
+            if (hasMatch) {
+              toExpand.add(pn.id);
+              projHas = true;
+              custHas = true;
+            }
+          });
+          if (projHas) toExpand.add(p.id);
+        });
+        if (custHas) toExpand.add(c.id);
+      });
+      setExpandedItems(toExpand);
+    }
+  };
+
   // --- Filtering & Sorting ---
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const hasTaskOnlyFilter = filterRisk || filterUrgency !== "all";
 
     const matchesCustomer = (c: Customer) =>
       !q ||
@@ -1604,60 +1751,71 @@ export default function App() {
       .map((c) => {
         const customerMatches = matchesCustomer(c);
 
+        const mappedProjects = (c.projects || [])
+          .map((p) => {
+            const projectMatches = customerMatches || matchesProject(p);
+            
+            return {
+              ...p,
+              pns: (p.pns || [])
+                .filter((pn) => {
+                  if (filterStatus && (pn.status || "").trim().toUpperCase() !== filterStatus) {
+                    return false;
+                  }
+                  if (filterProductLine && (pn.productLine || "").trim() !== filterProductLine) {
+                    return false;
+                  }
+                  return true;
+                })
+                .map((pn) => {
+                  const pnMatches = projectMatches || matchesPn(pn);
+                  
+                  return {
+                    ...pn,
+                    tasks: (pn.tasks || []).filter((t) => {
+                      const taskMatchesSearch = pnMatches || matchesTask(t);
+                      const matchesRisk = filterRisk ? t.status === "risk" : true;
+                      const matchesUrgency =
+                        filterUrgency === "all"
+                          ? true
+                          : getTaskUrgency(t).level === filterUrgency;
+                      return taskMatchesSearch && matchesRisk && matchesUrgency;
+                    }),
+                  };
+                })
+                .filter((pn) => {
+                  const pnMatches = projectMatches || matchesPn(pn);
+                  return pn.tasks.length > 0 || ((pnMatches || filterStatus || filterProductLine) && !hasTaskOnlyFilter);
+                }),
+            };
+          })
+          .filter((p) => {
+            const projectMatches = customerMatches || matchesProject(p);
+            return p.pns.length > 0 || (projectMatches && !hasTaskOnlyFilter && !filterStatus && !filterProductLine);
+          });
+
+        // Pinned projects float to top within customer
+        mappedProjects.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+
         return {
           ...c,
-          projects: (c.projects || [])
-            .map((p) => {
-              const projectMatches = customerMatches || matchesProject(p);
-              
-              return {
-                ...p,
-                pns: (p.pns || [])
-                  .filter((pn) => {
-                    if (filterStatus && (pn.status || "").trim().toUpperCase() !== filterStatus) {
-                      return false;
-                    }
-                    if (filterProductLine && (pn.productLine || "").trim() !== filterProductLine) {
-                      return false;
-                    }
-                    return true;
-                  })
-                  .map((pn) => {
-                    const pnMatches = projectMatches || matchesPn(pn);
-                    
-                    return {
-                      ...pn,
-                      tasks: (pn.tasks || []).filter((t) => {
-                        const taskMatchesSearch = pnMatches || matchesTask(t);
-                        const matchesRisk = filterRisk ? t.status === "risk" : true;
-                        return taskMatchesSearch && matchesRisk;
-                      }),
-                    };
-                  })
-                  .filter((pn) => {
-                    const pnMatches = projectMatches || matchesPn(pn);
-                    return pn.tasks.length > 0 || ((pnMatches || filterStatus || filterProductLine) && !filterRisk);
-                  }),
-              };
-            })
-            .filter((p) => {
-              const projectMatches = customerMatches || matchesProject(p);
-              return p.pns.length > 0 || (projectMatches && !filterRisk && !filterStatus && !filterProductLine);
-            }),
+          projects: mappedProjects,
         };
       })
       .filter((c) => {
         const customerMatches = matchesCustomer(c);
-        return c.projects.length > 0 || (customerMatches && !filterRisk && !filterStatus && !filterProductLine && !filterSales);
+        return c.projects.length > 0 || (customerMatches && !hasTaskOnlyFilter && !filterStatus && !filterProductLine && !filterSales);
       });
 
-    // Sorting
+    // Sorting: Pinned customers always first, then user sortType
     return filtered.sort((a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
       const aVal = sortType.startsWith('createdAt') ? (a.createdAt || 0) : (a.updatedAt || 0);
       const bVal = sortType.startsWith('createdAt') ? (b.createdAt || 0) : (b.updatedAt || 0);
       return sortType.endsWith('asc') ? aVal - bVal : bVal - aVal;
     });
-  }, [customers, searchQuery, filterRisk, filterStatus, filterProductLine, filterSales, sortType]);
+  }, [customers, searchQuery, filterRisk, filterUrgency, filterStatus, filterProductLine, filterSales, sortType]);
 
   const searchMatchStats = useMemo(() => {
     let projects = 0;
@@ -1776,6 +1934,166 @@ export default function App() {
 
   const getCurrentMarkerPos = () => {
     return getPositionFromDate(new Date());
+  };
+
+  const formatLocalYMD = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  };
+
+  const addDaysYMD = (dateStr: string, days: number) => {
+    const parts = dateStr.split("-").map(Number);
+    const d = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(dateStr);
+    d.setDate(d.getDate() + days);
+    return formatLocalYMD(d);
+  };
+
+  const getDateFromPosition = (x: number): string => {
+    const safeX = Math.max(0, x);
+    const { startYear, now } = timelineExtents;
+    if (viewMode === "day") {
+      const baseDate = new Date(now);
+      baseDate.setDate(now.getDate() - 14);
+      const daysOffset = Math.floor(safeX / columnWidth);
+      const result = new Date(baseDate);
+      result.setDate(baseDate.getDate() + daysOffset);
+      return formatLocalYMD(result);
+    } else if (viewMode === "week") {
+      const totalWeeks = safeX / columnWidth;
+      const weekIndex = Math.floor(totalWeeks);
+      const yearOffset = Math.floor(weekIndex / 52);
+      const year = startYear + yearOffset;
+      const weekNum = (weekIndex % 52) + 1;
+      const dayOffset = Math.min(6, Math.max(0, Math.floor((totalWeeks - weekIndex) * 7)));
+      const jan4 = new Date(year, 0, 4);
+      const jan4Day = jan4.getDay() || 7;
+      const mondayOfWeek1 = new Date(year, 0, 4 - (jan4Day - 1));
+      const result = new Date(mondayOfWeek1);
+      result.setDate(mondayOfWeek1.getDate() + (weekNum - 1) * 7 + dayOffset);
+      return formatLocalYMD(result);
+    } else {
+      const totalMonths = safeX / columnWidth;
+      const monthIndex = Math.floor(totalMonths);
+      const year = startYear + Math.floor(monthIndex / 12);
+      const month = monthIndex % 12;
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const day = Math.min(daysInMonth, Math.max(1, Math.floor((totalMonths - monthIndex) * daysInMonth) + 1));
+      return formatLocalYMD(new Date(year, month, day));
+    }
+  };
+
+  const isDateVisibleInTimeline = (dateStr?: string): boolean => {
+    if (!timelineRef.current || !dateStr) return true;
+    const pos = getPositionFromDate(dateStr);
+    const { scrollLeft, clientWidth } = timelineRef.current;
+    const margin = 48;
+    return pos >= scrollLeft + margin && pos <= scrollLeft + clientWidth - margin;
+  };
+
+  const scrollToDate = (dateStr?: string, behavior: ScrollBehavior = "smooth") => {
+    if (!timelineRef.current || !dateStr) return;
+    const pos = getPositionFromDate(dateStr);
+    const containerWidth = timelineRef.current.clientWidth;
+    const targetScrollLeft = pos - containerWidth / 3;
+    timelineRef.current.scrollTo({
+      left: Math.max(0, targetScrollLeft),
+      behavior,
+    });
+  };
+
+  const handleTogglePnExpand = (pn: PN) => {
+    const willExpand = !isItemExpanded(pn.id);
+    toggleExpand(pn.id);
+    if (willExpand && (pn.tasks || []).length > 0) {
+      const anyVisible = pn.tasks.some(
+        (t) => isDateVisibleInTimeline(t.startDate) || isDateVisibleInTimeline(t.endDate),
+      );
+      if (!anyVisible) {
+        const activeTasks = pn.tasks.filter((t) => t.status !== "done" && t.startDate);
+        const pool = activeTasks.length > 0 ? activeTasks : pn.tasks.filter((t) => t.startDate);
+        if (pool.length > 0) {
+          const earliest = [...pool].sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+          requestAnimationFrame(() => {
+            scrollToDate(earliest.startDate, "smooth");
+          });
+        }
+      }
+    }
+  };
+
+  const handlePnRowDoubleClick = (
+    e: React.MouseEvent<HTMLDivElement>,
+    customerId: string,
+    projectId: string,
+    pnId: string,
+  ) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickX = e.clientX - rect.left;
+    const startDate = getDateFromPosition(clickX);
+    const endDate = addDaysYMD(startDate, 6);
+    openNewTaskWithDates(customerId, projectId, pnId, startDate, endDate);
+  };
+
+  const handlePnRowMouseDown = (
+    e: React.MouseEvent<HTMLDivElement>,
+    customerId: string,
+    projectId: string,
+    pnId: string,
+  ) => {
+    if (e.button !== 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const originX = Math.max(0, e.clientX - rect.left);
+    let hasDragged = false;
+    let latestRange: {
+      customerId: string;
+      projectId: string;
+      pnId: string;
+      startX: number;
+      currentX: number;
+      startDate: string;
+      endDate: string;
+    } | null = null;
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const currX = Math.max(0, moveEvent.clientX - rect.left);
+      if (!hasDragged && Math.abs(currX - originX) <= 12) return;
+      hasDragged = true;
+      const minX = Math.min(originX, currX);
+      const maxX = Math.max(originX, currX);
+      const startDate = getDateFromPosition(minX);
+      let endDate = getDateFromPosition(maxX);
+      if (endDate < startDate) endDate = startDate;
+      latestRange = {
+        customerId,
+        projectId,
+        pnId,
+        startX: minX,
+        currentX: maxX,
+        startDate,
+        endDate,
+      };
+      setCreatingRange(latestRange);
+    };
+
+    const onMouseUp = () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      setCreatingRange(null);
+      if (hasDragged && latestRange) {
+        openNewTaskWithDates(
+          latestRange.customerId,
+          latestRange.projectId,
+          latestRange.pnId,
+          latestRange.startDate,
+          latestRange.endDate,
+        );
+      }
+    };
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
   };
 
   const handleDragResize = (
@@ -2080,7 +2398,7 @@ export default function App() {
             </span>
           </div>
 
-          <div className="hidden lg:block w-px h-4 bg-white/20 shrink-0 mx-0.5" />
+          <div className="hidden xl:block w-px h-4 bg-white/20 shrink-0 mx-0.5" />
 
           {/* Time Display Capsule Pill - Always shows Date, Weekday & Time */}
           <button
@@ -2088,7 +2406,7 @@ export default function App() {
             data-tauri-drag-region="false"
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             onClick={() => scrollToToday("smooth")}
-            className="h-8 px-2.5 rounded-xl border border-white/20 bg-white/[0.07] hover:bg-white/[0.15] active:scale-95 backdrop-blur-md flex flex-col justify-center text-left shrink-0 cursor-pointer transition-all duration-150 select-none group no-drag relative z-10 shadow-xs box-border overflow-hidden"
+            className="h-8 px-2 xl:px-2.5 rounded-xl border border-white/20 bg-white/[0.07] hover:bg-white/[0.15] active:scale-95 backdrop-blur-md flex flex-col justify-center text-left shrink-0 cursor-pointer transition-all duration-150 select-none group no-drag relative z-10 shadow-xs box-border overflow-hidden"
             title="点击回到今天"
           >
             <span className="text-[8.5px] font-medium text-white/75 group-hover:text-white transition-colors tabular-nums tracking-tight leading-none mb-1 whitespace-nowrap">
@@ -2113,9 +2431,9 @@ export default function App() {
         <div 
           data-tauri-drag-region
           onMouseDown={handleWindowDrag}
-          className="flex items-center gap-1 sm:gap-1.5 shrink-0 relative z-10 py-0.5"
+          className="flex items-center gap-1 xl:gap-1.5 shrink-0 relative z-10 py-0.5"
         >
-          {/* Risk Pill Button */}
+          {/* Risk & Active Filter Pill Buttons */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               data-no-drag="true"
@@ -2133,6 +2451,25 @@ export default function App() {
               <span className={cn("w-1.5 h-1.5 rounded-full", filterRisk ? "bg-red-400 animate-pulse" : "bg-white/40")} />
               <span>风险</span>
             </button>
+
+            {filterUrgency !== "all" && (
+              <button
+                data-no-drag="true"
+                data-tauri-drag-region="false"
+                style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+                onClick={() => setFilterUrgency("all")}
+                className={cn(
+                  "h-8 flex items-center gap-1 px-1.5 border rounded-xl text-[11px] font-bold transition-all shadow-xs shrink-0 cursor-pointer no-drag whitespace-nowrap",
+                  filterUrgency === "overdue"
+                    ? "bg-rose-500/25 hover:bg-rose-500/35 text-rose-100 border-rose-400/40"
+                    : "bg-amber-500/25 hover:bg-amber-500/35 text-amber-100 border-amber-400/40",
+                )}
+                title="清除逾期/临期筛选"
+              >
+                <span>{filterUrgency === "overdue" ? "已逾期" : "临期"}</span>
+                <X className="w-3 h-3 shrink-0 opacity-80" />
+              </button>
+            )}
 
             {filterStatus && (
               <button
@@ -2175,7 +2512,7 @@ export default function App() {
             )}
           </div>
 
-          <div className="w-px h-4 bg-white/20 shrink-0 mx-0.5 hidden sm:block" />
+          <div className="w-px h-4 bg-white/20 shrink-0 mx-0.5 hidden xl:block" />
 
           {/* View Mode Switcher (Day/Week/Month) */}
           {displayMode === "gantt" && (
@@ -2222,7 +2559,7 @@ export default function App() {
             data-tauri-drag-region="false"
             style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
             onClick={() => { setShowAddCustomerModal(true); }}
-            className="h-8 flex items-center justify-center gap-1 px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/30 transition-all text-[11px] font-semibold shrink-0 select-none whitespace-nowrap no-drag shadow-xs cursor-pointer"
+            className="h-8 flex items-center justify-center gap-1 px-1.5 xl:px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/30 transition-all text-[11px] font-semibold shrink-0 select-none whitespace-nowrap no-drag shadow-xs cursor-pointer"
             title="添加新客户"
           >
             <Plus className="w-3.5 h-3.5 shrink-0 text-white" />
@@ -2367,7 +2704,7 @@ export default function App() {
             </button>
           </div>
 
-          <div className="w-px h-4 bg-white/20 shrink-0 mx-0.5 hidden sm:block" />
+          <div className="w-px h-4 bg-white/20 shrink-0 mx-0.5 hidden xl:block" />
 
           {/* Action Tools: All icons always directly displayed and accessible */}
           <div className="flex items-center gap-1 shrink-0">
@@ -2389,7 +2726,7 @@ export default function App() {
               data-tauri-drag-region="false"
               style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
               onClick={() => fileInputRef.current?.click()}
-              className="h-8 flex items-center justify-center gap-1 px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/35 transition-all text-[11px] font-semibold shrink-0 cursor-pointer shadow-xs whitespace-nowrap no-drag"
+              className="h-8 flex items-center justify-center gap-1 px-1.5 xl:px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/35 transition-all text-[11px] font-semibold shrink-0 cursor-pointer shadow-xs whitespace-nowrap no-drag"
               title="导入 Excel"
             >
               <Upload className="w-3.5 h-3.5 shrink-0" />
@@ -2402,11 +2739,24 @@ export default function App() {
               data-tauri-drag-region="false"
               style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
               onClick={handleExportExcel}
-              className="h-8 flex items-center justify-center gap-1 px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/35 transition-all text-[11px] font-semibold shrink-0 cursor-pointer shadow-xs whitespace-nowrap no-drag"
+              className="h-8 flex items-center justify-center gap-1 px-1.5 xl:px-2 bg-white/[0.08] hover:bg-white/[0.18] active:scale-95 text-white rounded-xl border border-white/20 hover:border-white/35 transition-all text-[11px] font-semibold shrink-0 cursor-pointer shadow-xs whitespace-nowrap no-drag"
               title="导出 Excel"
             >
               <Download className="w-3.5 h-3.5 shrink-0" />
               <span>导出</span>
+            </button>
+
+            {/* Weekly Report Generator */}
+            <button
+              data-no-drag="true"
+              data-tauri-drag-region="false"
+              style={{ WebkitAppRegion: "no-drag" } as React.CSSProperties}
+              onClick={() => setIsWeeklyReportOpen(true)}
+              className="h-8 flex items-center justify-center gap-1 px-1.5 xl:px-2 bg-sky-500/15 hover:bg-sky-500/25 active:scale-95 text-sky-100 hover:text-white rounded-xl border border-sky-400/35 hover:border-sky-300/55 transition-all text-[11px] font-semibold shrink-0 cursor-pointer shadow-xs whitespace-nowrap no-drag"
+              title="一键生成 FAE 周报 / 客户进展摘要"
+            >
+              <ClipboardList className="w-3.5 h-3.5 shrink-0 text-sky-300" />
+              <span>周报</span>
             </button>
 
             {/* Clear Data */}
@@ -2517,10 +2867,10 @@ export default function App() {
               )}
             </div>
 
-            {/* Row 2: Action Toolbar / Search Summary */}
-            <div className="flex items-center justify-between gap-1.5 px-0.5">
-              {isSearching ? (
-                <div className="flex items-center gap-1.5 min-w-0">
+            {/* Row 2: Action Toolbar / Search Summary + Overdue/DueSoon Quick Pills */}
+            <div className="flex items-center justify-between gap-1 px-0.5 min-w-0">
+              <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+                {isSearching ? (
                   <span
                     className="text-[11px] font-semibold text-sky-300 bg-sky-500/15 border border-sky-400/25 px-1.5 py-0.5 rounded-md truncate"
                     title={`匹配 ${searchMatchStats.customers} 客户 / ${searchMatchStats.projects} 项目 / ${searchMatchStats.pns} 料号 / ${searchMatchStats.tasks} 任务`}
@@ -2529,22 +2879,54 @@ export default function App() {
                       ? `${searchMatchStats.customers}客户·${searchMatchStats.projects}项·${searchMatchStats.pns}PN`
                       : "无匹配结果"}
                   </span>
-                </div>
-              ) : (
-                /* Sort Selector */
-                <GlassSelect
-                  value={sortType}
-                  onChange={(val) => setSortType(val as any)}
-                  options={[
-                    { value: "createdAt_desc", label: "创建降序" },
-                    { value: "createdAt_asc", label: "创建升序" },
-                    { value: "updatedAt_desc", label: "修改降序" },
-                    { value: "updatedAt_asc", label: "修改升序" },
-                  ]}
-                  size="xs"
-                  className="!bg-black/[0.03] dark:!bg-white/[0.06] hover:!bg-black/[0.06] dark:hover:!bg-white/[0.1] !border-white/10 !rounded-md"
-                />
-              )}
+                ) : (
+                  /* Sort Selector */
+                  <GlassSelect
+                    value={sortType}
+                    onChange={(val) => setSortType(val as any)}
+                    options={[
+                      { value: "createdAt_desc", label: "创建降序" },
+                      { value: "createdAt_asc", label: "创建升序" },
+                      { value: "updatedAt_desc", label: "修改降序" },
+                      { value: "updatedAt_asc", label: "修改升序" },
+                    ]}
+                    size="xs"
+                    className="!bg-black/[0.03] dark:!bg-white/[0.06] hover:!bg-black/[0.06] dark:hover:!bg-white/[0.1] !border-white/10 !rounded-md shrink-0"
+                  />
+                )}
+
+                {/* Overdue / Due-Soon Quick Filter Pills */}
+                {!isSearching && urgencyStats.overdueCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleUrgencyFilter("overdue")}
+                    className={cn(
+                      "px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0",
+                      filterUrgency === "overdue"
+                        ? "bg-rose-500/35 text-rose-100 border-rose-400/60 shadow-xs"
+                        : "bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border-rose-400/30",
+                    )}
+                    title={`点击筛选 ${urgencyStats.overdueCount} 个已逾期未完成任务`}
+                  >
+                    逾期{urgencyStats.overdueCount}
+                  </button>
+                )}
+                {!isSearching && urgencyStats.dueSoonCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleUrgencyFilter("dueSoon")}
+                    className={cn(
+                      "px-1.5 py-0.5 rounded-md text-[10px] font-bold border transition-all active:scale-95 cursor-pointer whitespace-nowrap shrink-0",
+                      filterUrgency === "dueSoon"
+                        ? "bg-amber-500/35 text-amber-100 border-amber-400/60 shadow-xs"
+                        : "bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-400/30",
+                    )}
+                    title={`点击筛选 ${urgencyStats.dueSoonCount} 个 7 天内到期任务`}
+                  >
+                    临期{urgencyStats.dueSoonCount}
+                  </button>
+                )}
+              </div>
 
               {/* Expand / Collapse buttons without '全部' word */}
               <div className="flex items-center gap-1.5 shrink-0">
@@ -2573,7 +2955,7 @@ export default function App() {
             onScroll={handleSidebarScroll}
           >
             <div className="py-3 flex flex-col gap-1 relative" style={{ minHeight: "max-content" }}>
-            {filteredCustomers.length === 0 && (isSearching || filterRisk || filterStatus || filterProductLine || filterSales) && (
+            {filteredCustomers.length === 0 && (isSearching || filterRisk || filterUrgency !== "all" || filterStatus || filterProductLine || filterSales) && (
               <div className="flex flex-col items-center justify-center py-12 px-4 text-center gap-3 select-none">
                 <div className="w-10 h-10 rounded-2xl bg-white/[0.08] border border-white/15 flex items-center justify-center text-white/50">
                   <Search className="w-5 h-5" />
@@ -2588,6 +2970,7 @@ export default function App() {
                   onClick={() => {
                     setSearchQuery("");
                     setFilterRisk(false);
+                    setFilterUrgency("all");
                     setFilterStatus(null);
                     setFilterProductLine(null);
                     setFilterSales(null);
@@ -2677,29 +3060,47 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div 
-                    className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-1 shrink-0 z-10"
-                  >
+                  <div className="flex items-center gap-0.5 shrink-0 z-10">
                     <button
+                      type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        addProject(customer.id);
+                        togglePinCustomer(customer.id);
                       }}
-                      className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg transition-colors cursor-pointer"
-                      title="添加项目"
+                      className={cn(
+                        "p-1.5 rounded-lg transition-all duration-150 cursor-pointer",
+                        customer.pinned
+                          ? "opacity-100 text-amber-400 hover:bg-amber-400/15"
+                          : "opacity-0 group-hover:opacity-100 text-white/50 hover:text-amber-300 hover:bg-white/10",
+                      )}
+                      title={customer.pinned ? "取消置顶客户" : "置顶该重点客户"}
                     >
-                      <Plus className="w-4 h-4" />
+                      <Star className={cn("w-3.5 h-3.5", customer.pinned && "fill-amber-400")} />
                     </button>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteCustomer(customer.id);
-                      }}
-                      className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
-                      title="删除客户"
+                    <div 
+                      className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-0.5 shrink-0"
                     >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addProject(customer.id);
+                        }}
+                        className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg transition-colors cursor-pointer"
+                        title="添加项目"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteCustomer(customer.id);
+                        }}
+                        className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
+                        title="删除客户"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2744,29 +3145,47 @@ export default function App() {
                               )}
                             </div>
                           </div>
-                          <div 
-                            className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-1 shrink-0 z-10"
-                          >
+                          <div className="flex items-center gap-0.5 shrink-0 z-10">
                             <button
+                              type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                addPN(customer.id, project.id);
+                                togglePinProject(customer.id, project.id);
                               }}
-                              className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg cursor-pointer"
-                              title="添加料号PN"
+                              className={cn(
+                                "p-1 rounded-lg transition-all duration-150 cursor-pointer",
+                                project.pinned
+                                  ? "opacity-100 text-amber-400 hover:bg-amber-400/15"
+                                  : "opacity-0 group-hover:opacity-100 text-white/50 hover:text-amber-300 hover:bg-white/10",
+                              )}
+                              title={project.pinned ? "取消置顶项目" : "置顶该重点项目"}
                             >
-                              <Plus className="w-3.5 h-3.5" />
+                              <Star className={cn("w-3 h-3", project.pinned && "fill-amber-400")} />
                             </button>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                deleteProject(customer.id, project.id);
-                              }}
-                              className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
-                              title="删除项目"
+                            <div 
+                              className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-0.5 shrink-0"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  addPN(customer.id, project.id);
+                                }}
+                                className="p-1.5 text-white/70 hover:text-[var(--accent-hover-color,#FFFFFF)] hover:bg-[var(--accent-subtle-bg,rgba(255,255,255,0.1))] rounded-lg cursor-pointer"
+                                title="添加料号PN"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteProject(customer.id, project.id);
+                                }}
+                                className="p-1.5 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded-lg cursor-pointer"
+                                title="删除项目"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -2777,7 +3196,7 @@ export default function App() {
                               <div key={pn.id} className="flex flex-col gap-1">
                                 <div 
                                   className="group flex items-center gap-2 px-3 border-b border-white/15 rounded-xl hover:bg-black/[0.03] transition-colors h-9 shrink-0 cursor-pointer transform-gpu select-none"
-                                  onClick={() => toggleExpand(pn.id)}
+                                  onClick={() => handleTogglePnExpand(pn)}
                                 >
                                   <button
                                     className="p-1 hover:bg-black/5 rounded-lg transition-colors shrink-0"
@@ -2898,54 +3317,84 @@ export default function App() {
                                 {/* Tasks List */}
                                 {isItemExpanded(pn.id) && (
                                   <div className="ml-0 flex flex-col gap-1">
-                                    {(pn.tasks || []).map((task) => (
-                                      <div
-                                        key={task.id}
-                                        className="group flex items-center gap-2.5 pl-9 pr-3 border-b border-white/15 rounded-lg hover:bg-black/[0.05] dark:hover:bg-white/[0.05] transition-colors cursor-pointer h-8 shrink-0 select-none"
-                                        onClick={() => {
-                                          setSelectedTaskContext({
-                                            task,
-                                            customerId: customer.id,
-                                            projectId: project.id,
-                                            pnId: pn.id,
-                                          });
-                                          setIsModalOpen(true);
-                                        }}
-                                      >
+                                    {(pn.tasks || []).map((task) => {
+                                      const urgency = getTaskUrgency(task);
+                                      const isTaskHovered = hoveredTaskId === task.id;
+                                      return (
                                         <div
+                                          key={task.id}
+                                          onMouseEnter={() => setHoveredTaskId(task.id)}
+                                          onMouseLeave={() => setHoveredTaskId((prev) => (prev === task.id ? null : prev))}
                                           className={cn(
-                                            "w-1.5 h-1.5 rounded-full shrink-0",
-                                            getStatusColor(task.status),
+                                            "group flex items-center gap-2 pl-9 pr-3 border-b border-white/15 rounded-lg transition-colors cursor-pointer h-8 shrink-0 select-none",
+                                            isTaskHovered
+                                              ? "bg-white/[0.12]"
+                                              : "hover:bg-black/[0.05] dark:hover:bg-white/[0.05]",
                                           )}
-                                        />
-                                        <span className="flex-1 text-xs font-semibold text-white truncate glass-sub-text">
-                                          {renderHighlight(task.name, searchQuery)}
-                                        </span>
-                                        <div 
-                                          className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-1 z-10"
+                                          onClick={() => {
+                                            if (!isDateVisibleInTimeline(task.startDate)) {
+                                              scrollToDate(task.startDate, "smooth");
+                                            }
+                                            setSelectedTaskContext({
+                                              task,
+                                              customerId: customer.id,
+                                              projectId: project.id,
+                                              pnId: pn.id,
+                                            });
+                                            setIsModalOpen(true);
+                                          }}
                                         >
-                                          <User className="w-3 h-3 text-white/80" />
-                                          <span className="text-[10px] font-bold text-white/80 glass-sub-text">
-                                            {renderHighlight(task.owner, searchQuery)}
+                                          <div
+                                            className={cn(
+                                              "w-1.5 h-1.5 rounded-full shrink-0",
+                                              getStatusColor(task.status),
+                                            )}
+                                          />
+                                          <span className="flex-1 text-xs font-semibold text-white truncate glass-sub-text">
+                                            {renderHighlight(task.name, searchQuery)}
                                           </span>
-                                          <button
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              deleteTask(
-                                                customer.id,
-                                                project.id,
-                                                pn.id,
-                                                task.id,
-                                              );
-                                            }}
-                                            className="p-1 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded ml-1 cursor-pointer"
-                                            title="删除任务"
+                                          {urgency.level === "overdue" && (
+                                            <span
+                                              className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-400/35 shrink-0 whitespace-nowrap"
+                                              title={`截止 ${task.endDate}，已逾期 ${urgency.days} 天`}
+                                            >
+                                              逾{urgency.days}天
+                                            </span>
+                                          )}
+                                          {urgency.level === "dueSoon" && (
+                                            <span
+                                              className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 border border-amber-400/35 shrink-0 whitespace-nowrap"
+                                              title={`截止 ${task.endDate}，${urgency.days === 0 ? "今天到期" : `剩余 ${urgency.days} 天`}`}
+                                            >
+                                              {urgency.days === 0 ? "今日" : `${urgency.days}天`}
+                                            </span>
+                                          )}
+                                          <div 
+                                            className="opacity-0 translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all duration-200 flex items-center gap-1 z-10 shrink-0"
                                           >
-                                            <Trash2 className="w-2.5 h-2.5" />
-                                          </button>
+                                            <User className="w-3 h-3 text-white/80" />
+                                            <span className="text-[10px] font-bold text-white/80 glass-sub-text">
+                                              {renderHighlight(task.owner, searchQuery)}
+                                            </span>
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                deleteTask(
+                                                  customer.id,
+                                                  project.id,
+                                                  pn.id,
+                                                  task.id,
+                                                );
+                                              }}
+                                              className="p-1 text-white/70 hover:text-[#FF3B30] hover:bg-[#FF3B30]/5 rounded ml-1 cursor-pointer"
+                                              title="删除任务"
+                                            >
+                                              <Trash2 className="w-2.5 h-2.5" />
+                                            </button>
+                                          </div>
                                         </div>
-                                      </div>
-                                    ))}
+                                      );
+                                    })}
                                   </div>
                                 )}
                               </div>
@@ -3106,23 +3555,47 @@ export default function App() {
                                   key={pn.id}
                                   className="flex flex-col gap-1"
                                 >
-                                  {/* PN Row Spacer */}
+                                  {/* PN Row Spacer - Double-click or Drag horizontally to create task */}
                                   <div 
+                                    onDoubleClick={(e) => handlePnRowDoubleClick(e, customer.id, project.id, pn.id)}
+                                    onMouseDown={(e) => handlePnRowMouseDown(e, customer.id, project.id, pn.id)}
+                                    title="双击或按住水平拖拽框选，快速在该料号下新建任务"
                                     className={cn(
-                                      "h-9 border-b border-black/[0.02] dark:border-white/[0.01] shrink-0 transition-all duration-150 relative hover:bg-black/[0.025] dark:hover:bg-white/[0.03]",
+                                      "h-9 border-b border-black/[0.02] dark:border-white/[0.01] shrink-0 transition-all duration-150 relative hover:bg-[#007AFF]/[0.07] cursor-crosshair",
                                     )}
-                                  />
+                                  >
+                                    {creatingRange && creatingRange.pnId === pn.id && (
+                                      <div
+                                        className="absolute top-1.5 bottom-1.5 rounded-full bg-[#007AFF]/45 border border-[#60A5FA]/80 backdrop-blur-md shadow-[0_0_16px_rgba(0,122,255,0.45)] pointer-events-none z-20 flex items-center px-2.5 overflow-visible"
+                                        style={{
+                                          left: creatingRange.startX,
+                                          width: Math.max(24, creatingRange.currentX - creatingRange.startX),
+                                        }}
+                                      >
+                                        <span className="absolute -top-6 left-1/2 -translate-x-1/2 bg-[#1D1D1F]/95 text-white text-[10px] font-bold px-2 py-0.5 rounded-md border border-white/15 shadow-lg whitespace-nowrap">
+                                          {creatingRange.startDate} ~ {creatingRange.endDate} · {getDaysBetween(creatingRange.startDate, creatingRange.endDate)}天
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
 
                                   {isItemExpanded(pn.id) && (
                                     <div className="flex flex-col gap-1">
                                       {(pn.tasks || []).map((task) => {
                                         const currentTask = dragTask && dragTask.id === task.id ? dragTask : task;
                                         const pos = getTaskPosition(currentTask);
+                                        const urgency = getTaskUrgency(currentTask);
+                                        const isTaskHovered = hoveredTaskId === task.id;
                                         return (
                                           <div
                                             key={task.id}
+                                            onMouseEnter={() => setHoveredTaskId(task.id)}
+                                            onMouseLeave={() => setHoveredTaskId((prev) => (prev === task.id ? null : prev))}
                                             className={cn(
-                                              "h-8 border-b border-black/[0.03] dark:border-white/[0.02] relative group shrink-0 transition-all duration-150 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
+                                              "h-8 border-b border-black/[0.03] dark:border-white/[0.02] relative group shrink-0 transition-all duration-150",
+                                              isTaskHovered
+                                                ? "bg-white/[0.08]"
+                                                : "hover:bg-black/[0.03] dark:hover:bg-white/[0.04]",
                                             )}
                                           >
                                             {/* Task Bar */}
@@ -3130,11 +3603,11 @@ export default function App() {
                                               <motion.div
                                                 layoutId={task.id}
                                                 className={cn(
-                                                  "absolute top-1.5 bottom-1.5 rounded-full shadow-sm cursor-pointer flex items-center px-3 task-bar-transition hover:shadow-lg hover:brightness-105 active:scale-[0.99] z-10",
+                                                  "absolute top-1.5 bottom-1.5 rounded-full shadow-sm cursor-pointer flex items-center px-3 task-bar-transition hover:shadow-lg hover:brightness-105 active:scale-[0.99] z-10 text-white",
                                                   getStatusColor(currentTask.status),
-                                                  currentTask.status === "waiting"
-                                                    ? "text-white"
-                                                    : "text-white",
+                                                  urgency.level === "overdue" && "ring-1 ring-rose-300/90 shadow-[0_0_12px_rgba(255,59,48,0.4)]",
+                                                  urgency.level === "dueSoon" && "ring-1 ring-amber-300/80",
+                                                  isTaskHovered && "ring-2 ring-white/90 brightness-110 shadow-lg",
                                                 )}
                                                 style={{
                                                   left: pos.left,
@@ -3167,6 +3640,16 @@ export default function App() {
                                                     <span className="bg-[#007AFF]/20 text-[#007AFF] px-1.5 py-0.5 rounded-md ml-1 font-mono">
                                                       {getDaysBetween(currentTask.startDate, currentTask.endDate)}天
                                                     </span>
+                                                    {urgency.level === "overdue" && (
+                                                      <span className="bg-rose-500/25 text-rose-200 px-1.5 py-0.5 rounded-md font-bold">
+                                                        已逾期 {urgency.days} 天
+                                                      </span>
+                                                    )}
+                                                    {urgency.level === "dueSoon" && (
+                                                      <span className="bg-amber-500/25 text-amber-200 px-1.5 py-0.5 rounded-md font-bold">
+                                                        {urgency.days === 0 ? "今天到期" : `剩余 ${urgency.days} 天`}
+                                                      </span>
+                                                    )}
                                                   </div>
                                                 </div>
 
@@ -3266,6 +3749,7 @@ export default function App() {
                  prev.map((c) => (c.id === updatedCustomer.id ? updatedCustomer : c))
                );
              }}
+             onBatchUpdatePNs={handleBatchUpdatePNs}
            />
         )}
       </main>
@@ -3514,6 +3998,7 @@ export default function App() {
         isOpen={isOverviewOpen}
         onClose={() => setIsOverviewOpen(false)}
         customers={customers}
+        onOpenWeeklyReport={() => setIsWeeklyReportOpen(true)}
         onFilterStatus={(status) => {
           setFilterStatus(status);
           setFilterProductLine(null);
@@ -3579,6 +4064,12 @@ export default function App() {
           });
           setExpandedItems(newExpanded);
         }}
+      />
+
+      <WeeklyReportModal
+        isOpen={isWeeklyReportOpen}
+        onClose={() => setIsWeeklyReportOpen(false)}
+        customers={customers}
       />
     </div>
   );

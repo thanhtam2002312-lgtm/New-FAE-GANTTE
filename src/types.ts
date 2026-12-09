@@ -37,6 +37,7 @@ export interface PN {
 export interface Project {
   id: string;
   name: string;
+  pinned?: boolean;
   mpSchedule?: string;
   marketSegment?: string;
   ltrAmt?: string;
@@ -53,6 +54,7 @@ export interface Customer {
   id: string;
   nameZh: string;
   nameEn: string;
+  pinned?: boolean;
   customerCode?: string;
   salesEn?: string;
   salesCn?: string;

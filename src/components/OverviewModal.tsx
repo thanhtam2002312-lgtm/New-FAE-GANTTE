@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { X, Users, FolderKanban, Cpu, CheckCircle2, TrendingUp, BarChart3, Activity, UserCircle, ArrowLeft } from 'lucide-react';
+import { X, Users, FolderKanban, Cpu, CheckCircle2, TrendingUp, BarChart3, Activity, UserCircle, ArrowLeft, ClipboardList } from 'lucide-react';
 import { Customer, PN, Project, Task } from '../types';
 import { cn } from '../utils/cn';
 import { getBadgeColor } from '../utils/colors';
@@ -13,9 +13,10 @@ interface OverviewModalProps {
   onFilterStatus?: (status: string) => void;
   onFilterProductLine?: (pl: string) => void;
   onFilterSales?: (sales: string) => void;
+  onOpenWeeklyReport?: () => void;
 }
 
-export function OverviewModal({ isOpen, onClose, customers, onFilterStatus, onFilterProductLine, onFilterSales }: OverviewModalProps) {
+export function OverviewModal({ isOpen, onClose, customers, onFilterStatus, onFilterProductLine, onFilterSales, onOpenWeeklyReport }: OverviewModalProps) {
   const [detailView, setDetailView] = useState<'customers' | 'projects' | 'pns' | 'tasks' | null>(null);
   const [detailFilter, setDetailFilter] = useState<string | null>(null);
   const [recentView, setRecentView] = useState<'projects' | 'pns' | 'tasks'>('projects');
@@ -204,12 +205,27 @@ export function OverviewModal({ isOpen, onClose, customers, onFilterStatus, onFi
                 </p>
               </div>
             </div>
-            <button
-              onClick={onClose}
-              className="p-2 hover:bg-white/15 rounded-full transition-colors"
-            >
-              <X className="w-6 h-6 text-white/70" />
-            </button>
+            <div className="flex items-center gap-2.5">
+              {onOpenWeeklyReport && (
+                <button
+                  onClick={() => {
+                    onClose();
+                    onOpenWeeklyReport();
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#007AFF]/20 hover:bg-[#007AFF]/35 border border-[#007AFF]/40 text-xs font-semibold text-white transition-all active:scale-95 cursor-pointer shadow-xs"
+                  title="一键汇总当前项目与任务生成 FAE 周报"
+                >
+                  <ClipboardList className="w-4 h-4 text-[#60A5FA]" />
+                  <span>生成周报</span>
+                </button>
+              )}
+              <button
+                onClick={onClose}
+                className="p-2 hover:bg-white/15 rounded-full transition-colors cursor-pointer"
+              >
+                <X className="w-6 h-6 text-white/70" />
+              </button>
+            </div>
           </div>
 
           {/* Content */}
